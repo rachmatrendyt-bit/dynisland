@@ -1,0 +1,341 @@
+name: Build APK v2
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Terima lisensi Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - name: Tulis source project
+        run: |
+          cat > settings.gradle.kts <<'ENDFILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "DynamicIsland"
+          include(":app")
+          ENDFILE
+          cat > build.gradle.kts <<'ENDFILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          ENDFILE
+          cat > gradle.properties <<'ENDFILE'
+          android.useAndroidX=true
+          ENDFILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'ENDFILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.dynamicisland"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.dynamicisland"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          ENDFILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ENDFILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <application
+                  android:label="Dynamic Island"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.DarkActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".IslandService"
+                      android:exported="true"
+                      android:label="Dynamic Island"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          ENDFILE
+          mkdir -p app/src/main/java/com/dynamicisland
+          cat > app/src/main/java/com/dynamicisland/MainActivity.kt <<'ENDFILE'
+          package com.dynamicisland
+
+          import android.app.Activity
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.service.notification.NotificationListenerService
+          import android.widget.Button
+          import android.widget.LinearLayout
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 96, 48, 48) }
+                  fun add(t: String, f: () -> Unit) =
+                      l.addView(Button(this).apply { text = t; setOnClickListener { f() } })
+                  add("1. Izinkan tampil di atas aplikasi lain") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  add("2. Beri akses notifikasi") {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  }
+                  add("3. Aktifkan island (setelah 1 & 2)") {
+                      NotificationListenerService.requestRebind(ComponentName(this, IslandService::class.java))
+                  }
+                  setContentView(l)
+              }
+          }
+          ENDFILE
+          mkdir -p app/src/main/java/com/dynamicisland
+          cat > app/src/main/java/com/dynamicisland/IslandService.kt <<'ENDFILE'
+          package com.dynamicisland
+
+          import android.app.Notification
+          import android.app.PendingIntent
+          import android.app.RemoteInput
+          import android.content.*
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.MediaMetadata
+          import android.media.session.MediaController
+          import android.media.session.MediaSessionManager
+          import android.media.session.PlaybackState
+          import android.os.*
+          import android.provider.Settings
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+          import android.text.TextUtils
+          import android.view.*
+          import android.view.WindowManager.LayoutParams as LP
+          import android.view.animation.OvershootInterpolator
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.*
+
+          class IslandService : NotificationListenerService() {
+              private lateinit var wm: WindowManager
+              private lateinit var box: LinearLayout
+              private lateinit var lp: LP
+              private var added = false
+              private val ui = Handler(Looper.getMainLooper())
+              private var sbn: StatusBarNotification? = null
+              private var flash: String? = null
+              private var expanded = false
+              private var mc: MediaController? = null
+              private val base = LP.FLAG_NOT_TOUCH_MODAL or LP.FLAG_WATCH_OUTSIDE_TOUCH or LP.FLAG_LAYOUT_IN_SCREEN
+
+              private val hide = Runnable { if (!expanded) { sbn = null; flash = null; render() } }
+              private val mcb = object : MediaController.Callback() {
+                  override fun onPlaybackStateChanged(s: PlaybackState?) = render()
+                  override fun onMetadataChanged(m: MediaMetadata?) = render()
+              }
+              private val power = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
+                      val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                      val pct = b?.let { it.getIntExtra("level", 0) * 100 / it.getIntExtra("scale", 100) } ?: 0
+                      show { flash = "⚡ Mengisi daya $pct%" }
+                  }
+              }
+
+              override fun onListenerConnected() {
+                  if (added || !Settings.canDrawOverlays(this)) return
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = GradientDrawable().apply { setColor(Color.BLACK); cornerRadius = dp(24).toFloat() }
+                      setPadding(dp(16), dp(8), dp(16), dp(8))
+                      visibility = View.GONE
+                      setOnClickListener { if (!expanded) { expanded = true; ui.removeCallbacks(hide); render() } }
+                      setOnTouchListener { _, e ->
+                          if (e.action == MotionEvent.ACTION_OUTSIDE && expanded) collapse()
+                          false
+                      }
+                  }
+                  lp = LP(LP.WRAP_CONTENT, LP.WRAP_CONTENT, LP.TYPE_APPLICATION_OVERLAY,
+                      base or LP.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
+                      gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                      y = dp(10)
+                      softInputMode = LP.SOFT_INPUT_ADJUST_PAN
+                  }
+                  wm.addView(box, lp)
+                  added = true
+                  val cn = ComponentName(this, IslandService::class.java)
+                  val sm = getSystemService(MediaSessionManager::class.java)
+                  sm.addOnActiveSessionsChangedListener(MediaSessionManager.OnActiveSessionsChangedListener { pick(it) }, cn)
+                  pick(sm.getActiveSessions(cn))
+                  registerReceiver(power, IntentFilter(Intent.ACTION_POWER_CONNECTED))
+              }
+
+              override fun onListenerDisconnected() {
+                  if (!added) return
+                  added = false
+                  runCatching { wm.removeView(box); unregisterReceiver(power); mc?.unregisterCallback(mcb) }
+              }
+
+              override fun onNotificationPosted(n: StatusBarNotification) {
+                  val no = n.notification
+                  if (!added || n.packageName == packageName || no.category == Notification.CATEGORY_TRANSPORT) return
+                  if ((no.flags and (Notification.FLAG_GROUP_SUMMARY or Notification.FLAG_ONGOING_EVENT)) != 0) return
+                  if (no.extras.getCharSequence(Notification.EXTRA_TITLE) == null) return
+                  ui.post { show { sbn = n } }
+              }
+
+              override fun onNotificationRemoved(n: StatusBarNotification) {
+                  if (added && n.key == sbn?.key) ui.post { sbn = null; expanded = false; render() }
+              }
+
+              private fun pick(l: List<MediaController>?) {
+                  mc?.unregisterCallback(mcb)
+                  mc = l?.firstOrNull()
+                  mc?.registerCallback(mcb)
+                  ui.post { render() }
+              }
+
+              private fun show(f: () -> Unit) {
+                  f(); expanded = false; render()
+                  box.scaleX = .6f; box.scaleY = .6f
+                  box.animate().scaleX(1f).scaleY(1f).setDuration(250).setInterpolator(OvershootInterpolator()).start()
+                  ui.removeCallbacks(hide); ui.postDelayed(hide, 5000)
+              }
+
+              private fun collapse() { expanded = false; render(); ui.postDelayed(hide, 1500) }
+
+              private fun render() {
+                  if (!added) return
+                  box.removeAllViews()
+                  val n = sbn
+                  val c = mc?.takeIf { it.playbackState?.state == PlaybackState.STATE_PLAYING || (expanded && n == null) }
+                  when {
+                      flash != null -> box.addView(label(flash!!, 14f, true))
+                      n != null -> notif(n)
+                      c != null -> media(c)
+                      else -> { box.visibility = View.GONE; return }
+                  }
+                  box.minimumWidth = dp(if (expanded) 330 else 0)
+                  val focusable = expanded && n != null && replyAction(n) != null
+                  lp.flags = if (focusable) base else base or LP.FLAG_NOT_FOCUSABLE
+                  box.visibility = View.VISIBLE
+                  wm.updateViewLayout(box, lp)
+              }
+
+              private fun notif(n: StatusBarNotification) {
+                  val e = n.notification.extras
+                  val title = e.getCharSequence(Notification.EXTRA_TITLE) ?: ""
+                  val text = e.getCharSequence(Notification.EXTRA_TEXT) ?: ""
+                  val head = row()
+                  head.addView(ImageView(this).apply {
+                      setImageDrawable(n.notification.smallIcon?.loadDrawable(this@IslandService))
+                      setColorFilter(Color.WHITE)
+                  }, LinearLayout.LayoutParams(dp(20), dp(20)))
+                  head.addView(label(if (expanded) "$title" else "$title: $text", 13f, true).apply {
+                      isSingleLine = true; ellipsize = TextUtils.TruncateAt.END
+                      if (!expanded) maxWidth = dp(220)
+                      setPadding(dp(8), 0, 0, 0)
+                  })
+                  box.addView(head)
+                  if (!expanded) return
+                  box.addView(label(text, 13f, false).apply {
+                      setTextColor(0xFFBBBBBB.toInt()); maxLines = 5; setPadding(0, dp(6), 0, dp(6))
+                  })
+                  val r = row()
+                  val act = replyAction(n)
+                  if (act != null) {
+                      val et = EditText(this).apply {
+                          hint = "Balas…"; setHintTextColor(Color.GRAY); setTextColor(Color.WHITE)
+                          background = null; maxLines = 3; imeOptions = EditorInfo.IME_ACTION_SEND
+                          setSingleLine(true)
+                          setOnEditorActionListener { v, id, _ ->
+                              if (id == EditorInfo.IME_ACTION_SEND) { send(act, v.text.toString()); true } else false
+                          }
+                      }
+                      r.addView(et, LinearLayout.LayoutParams(0, LP.WRAP_CONTENT, 1f))
+                      r.addView(btn("Kirim") { send(act, et.text.toString()) })
+                      et.post { et.requestFocus(); getSystemService(InputMethodManager::class.java).showSoftInput(et, 0) }
+                  } else r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                  n.notification.contentIntent?.let { pi -> r.addView(btn("Buka") { runCatching { pi.send() }; collapse() }) }
+                  box.addView(r)
+              }
+
+              private fun media(c: MediaController) {
+                  val md = c.metadata
+                  val t = md?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Memutar"
+                  box.addView(label("♪ $t", 13f, true).apply {
+                      isSingleLine = true; ellipsize = TextUtils.TruncateAt.END
+                      if (!expanded) maxWidth = dp(220)
+                  })
+                  if (!expanded) return
+                  box.addView(label(md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "", 12f, false).apply {
+                      setTextColor(0xFFBBBBBB.toInt())
+                  })
+                  val r = row().apply { gravity = Gravity.CENTER }
+                  r.addView(btn("⏮") { c.transportControls.skipToPrevious() })
+                  r.addView(btn("⏯") {
+                      if (c.playbackState?.state == PlaybackState.STATE_PLAYING) c.transportControls.pause()
+                      else c.transportControls.play()
+                  })
+                  r.addView(btn("⏭") { c.transportControls.skipToNext() })
+                  box.addView(r)
+              }
+
+              private fun replyAction(n: StatusBarNotification): Notification.Action? {
+                  val l = n.notification.actions?.filter { !it.remoteInputs.isNullOrEmpty() } ?: return null
+                  return l.firstOrNull { it.semanticAction == Notification.Action.SEMANTIC_ACTION_REPLY } ?: l.firstOrNull()
+              }
+
+              private fun send(a: Notification.Action, msg: String) {
+                  if (msg.isBlank()) return
+                  val i = Intent(); val b = Bundle()
+                  a.remoteInputs.forEach { b.putCharSequence(it.resultKey, msg) }
+                  RemoteInput.addResultsToIntent(a.remoteInputs, i, b)
+                  try { a.actionIntent.send(this, 0, i); show { sbn = null; flash = "✓ Terkirim" } }
+                  catch (_: PendingIntent.CanceledException) { show { sbn = null; flash = "✗ Gagal kirim" } }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+              private fun label(t: CharSequence, sp: Float, bold: Boolean) = TextView(this).apply {
+                  text = t; textSize = sp; setTextColor(Color.WHITE); if (bold) setTypeface(null, Typeface.BOLD)
+              }
+              private fun btn(t: String, f: () -> Unit) = TextView(this).apply {
+                  text = t; textSize = 14f; setTextColor(0xFF4DA3FF.toInt())
+                  setPadding(dp(10), dp(8), dp(10), dp(8)); setOnClickListener { f() }
+              }
+          }
+          ENDFILE
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DynamicIsland-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
